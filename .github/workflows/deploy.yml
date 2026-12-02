@@ -1,0 +1,61 @@
+# Builds the image and pushes it to the Forgejo registry (git.noudsavenije.nl).
+# The Kubernetes CronJob (see aoc-leaderboard-go/k8s/) always pulls ":latest",
+# so this is the whole deploy — no further step touches the cluster. The
+# manifests themselves are applied by Argo CD (see argocd/), synced from the
+# Forgejo pull-mirror of this repo (refreshes every 10 minutes on its own).
+name: deploy
+on:
+  push:
+    branches: [master]
+    paths:
+      - "aoc-leaderboard-go/**/*.go"
+      - "!aoc-leaderboard-go/**/*_test.go"
+      - "aoc-leaderboard-go/go.mod"
+      - "aoc-leaderboard-go/go.sum"
+      - "aoc-leaderboard-go/Dockerfile"
+  workflow_dispatch: {}
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aoc-leaderboard-go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: aoc-leaderboard-go/go.mod
+      - run: go vet ./... && go test ./...
+
+  build-and-push:
+    needs: test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aoc-leaderboard-go
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to the Forgejo registry
+        env:
+          REGISTRY_USERNAME: ${{ secrets.FORGEJO_PACKAGE_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.FORGEJO_PACKAGE_TOKEN }}
+        run: echo "$REGISTRY_PASSWORD" | docker login git.noudsavenije.nl -u "$REGISTRY_USERNAME" --password-stdin
+
+      - name: Build and push image (linux/amd64)
+        run: |
+          IMAGE=git.noudsavenije.nl/aoc/aoc-leaderboard-go
+          TAG="${GITHUB_SHA::12}"
+          docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "$IMAGE:$TAG" -t "$IMAGE:latest" .
+          docker push "$IMAGE:$TAG"
+          docker push "$IMAGE:latest"

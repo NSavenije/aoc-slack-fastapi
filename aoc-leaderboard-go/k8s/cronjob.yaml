@@ -1,0 +1,39 @@
+# Image tag is set per-deploy (see deploy workflow / README); this file keeps
+# a placeholder so it's always valid on its own.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: aoc-leaderboard
+  namespace: aoc
+spec:
+  # Every 15 min, Dec 1-12 only; hours are UTC (06:00-22:59 Amsterdam in
+  # winter) with a margin either side. The job itself enforces the exact
+  # windows from the clock (run.go autoPlan), so a late or doubled tick is
+  # harmless.
+  schedule: "*/15 5-21 1-12 12 *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 300
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 60
+      template:
+        spec:
+          restartPolicy: Never
+          imagePullSecrets:
+            - name: forgejo-registry
+          containers:
+            - name: aoc-leaderboard
+              image: git.noudsavenije.nl/aoc/aoc-leaderboard-go:latest
+              envFrom:
+                - secretRef:
+                    name: aoc-secrets
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 200m
+                  memory: 64Mi
