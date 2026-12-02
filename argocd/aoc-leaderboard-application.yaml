@@ -1,0 +1,28 @@
+# Not synced by Argo CD itself (deliberately outside aoc-leaderboard-go/k8s,
+# the path this Application watches) — apply it once directly:
+#   kubectl apply -f argocd/aoc-leaderboard-application.yaml
+# Matches how the platform's other prod Applications (blogsite-prd,
+# homepage-prd) are bootstrapped today: a plain Application CR, not yet
+# discovered through an ApplicationSet/app-of-apps layer.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: aoc-leaderboard
+  namespace: argocd
+spec:
+  project: default
+  source:
+    # Forgejo pull-mirror of github.com/NSavenije/aoc-slack-fastapi (source of
+    # truth stays on GitHub); ArgoCD only needs read access to this mirror.
+    repoURL: https://git.noudsavenije.nl/aoc/aoc-slack-fastapi.git
+    targetRevision: master
+    path: aoc-leaderboard-go/k8s
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: aoc
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

@@ -2,16 +2,10 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
-	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
-	"os/signal"
 	"strconv"
-	"strings"
-	"syscall"
 	"time"
 	_ "time/tzdata" // timezone data inside minimal images
 )
@@ -90,75 +84,45 @@ func newJob() *Job {
 	return j
 }
 
+// main runs a single check and exits. A Kubernetes CronJob invokes it every
+// 15 minutes during the event window; the job itself decides from the clock
+// what is due (see run.go's autoPlan), so a missed or doubled-up tick is
+// harmless.
+//
+// MODE, TARGET, DRY and RUN_LOOKBACK let a manually created Job override the
+// schedule for a one-off run, e.g.:
+//
+//	kubectl create job --from=cronjob/aoc-leaderboard manual-1 \
+//	  -n aoc --dry-run=client -o yaml \
+//	  | kubectl set env -f - --local MODE=stars TARGET=vesta RUN_LOOKBACK=8760h -o yaml \
+//	  | kubectl apply -f -
 func main() {
 	job := newJob()
-	token := os.Getenv("TRIGGER_TOKEN")
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintln(w, "ok")
-	})
-	// POST /run[?mode=leaderboard|stars][&target=slack|vesta][&lookback=8760h][&dry=1] — called by the schedule.
-	mux.HandleFunc("POST /run", func(w http.ResponseWriter, r *http.Request) {
-		if token != "" {
-			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
-		defer cancel()
-		q := r.URL.Query()
-		opts := Options{Mode: Mode(q.Get("mode")), Target: Target(q.Get("target")), Dry: q.Get("dry") == "1"}
-		switch opts.Mode {
-		case ModeAuto, ModeLeaderboard, ModeStars:
-		default:
-			http.Error(w, "bad mode (use leaderboard or stars, or omit)", http.StatusBadRequest)
-			return
-		}
-		switch opts.Target {
-		case TargetBoth, TargetSlack, TargetVesta:
-		default:
-			http.Error(w, "bad target (use slack or vesta, or omit)", http.StatusBadRequest)
-			return
-		}
-		if v := q.Get("lookback"); v != "" {
-			d, err := time.ParseDuration(v)
-			if err != nil {
-				http.Error(w, "bad lookback: "+err.Error(), http.StatusBadRequest)
-				return
-			}
-			opts.Lookback = d
-		}
-		res, err := job.Run(ctx, opts)
+	opts := Options{
+		Mode:   Mode(os.Getenv("MODE")),
+		Target: Target(os.Getenv("TARGET")),
+		Dry:    os.Getenv("DRY") == "1",
+	}
+	if v := os.Getenv("RUN_LOOKBACK"); v != "" {
+		d, err := time.ParseDuration(v)
 		if err != nil {
-			slog.Error("run failed", "err", err, "done", res.Actions)
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
+			slog.Error("bad RUN_LOOKBACK", "err", err)
+			os.Exit(1)
 		}
-		if len(res.Actions) == 0 {
-			fmt.Fprintf(w, "skipped: %s\n", res.Reason)
-			return
-		}
-		fmt.Fprintf(w, "done: %s\n", strings.Join(res.Actions, "; "))
-	})
+		opts.Lookback = d
+	}
 
-	addr := ":" + env("PORT", "8080")
-	slog.Info("listening", "addr", addr, "year", job.Cfg.Year)
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-
-	// The platform sends SIGTERM when scaling down: finish in-flight runs first.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer stop()
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-	}()
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		slog.Error("server stopped", "err", err)
+	res, err := job.Run(ctx, opts)
+	if err != nil {
+		slog.Error("run failed", "err", err, "done", res.Actions)
 		os.Exit(1)
 	}
+	if len(res.Actions) == 0 {
+		slog.Info("skipped", "reason", res.Reason)
+		return
+	}
+	slog.Info("done", "actions", res.Actions)
 }
